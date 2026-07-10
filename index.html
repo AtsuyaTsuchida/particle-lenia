@@ -1,0 +1,310 @@
+<meta charset="utf-8">
+<title>Particle Lenia — WebGPU</title>
+<style>
+  :root { color-scheme: dark; }
+  html,body { margin:0; height:100%; background:#05060a; overflow:hidden;
+    font:12px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:#cdd3e0; }
+  #cv { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  #panel { position:fixed; top:10px; left:10px; width:230px; padding:12px 14px;
+    background:rgba(12,14,22,.78); backdrop-filter:blur(8px);
+    border:1px solid rgba(120,140,200,.18); border-radius:10px; user-select:none; }
+  #panel h1 { margin:0 0 8px; font-size:12px; letter-spacing:.14em; text-transform:uppercase;
+    color:#8ea2d6; font-weight:600; }
+  .row { display:flex; align-items:center; justify-content:space-between; margin:6px 0; gap:8px; }
+  .row label { flex:0 0 auto; color:#93a0bd; }
+  .row input[type=range] { flex:1; accent-color:#6d8bff; height:2px; }
+  .row .val { flex:0 0 40px; text-align:right; color:#e6ebf7; font-variant-numeric:tabular-nums; }
+  .btns { display:flex; gap:6px; margin-top:10px; }
+  .btns button { flex:1; padding:6px 0; background:rgba(90,110,190,.16); color:#cdd6ec;
+    border:1px solid rgba(120,140,200,.25); border-radius:7px; cursor:pointer; font-size:11px; }
+  .btns button:hover { background:rgba(110,135,230,.28); }
+  #stat { margin-top:8px; color:#66708c; font-size:10.5px; font-variant-numeric:tabular-nums; }
+  #hint { position:fixed; bottom:10px; left:10px; color:#4b5470; font-size:10.5px; }
+  #err { position:fixed; inset:0; display:none; place-items:center; text-align:center; padding:40px;
+    color:#ff9a9a; font-size:14px; }
+</style>
+
+<canvas id="cv"></canvas>
+<div id="panel">
+  <h1>Particle Lenia</h1>
+  <div class="row"><label>μ_g growth</label><input id="muG" type="range" min="0.1" max="1.2" step="0.005" value="0.6"><span class="val" id="muG_v"></span></div>
+  <div class="row"><label>σ_g width</label><input id="sigG" type="range" min="0.02" max="0.4" step="0.002" value="0.15"><span class="val" id="sigG_v"></span></div>
+  <div class="row"><label>μ_k kernel</label><input id="muK" type="range" min="1" max="8" step="0.05" value="4.0"><span class="val" id="muK_v"></span></div>
+  <div class="row"><label>σ_k width</label><input id="sigK" type="range" min="0.3" max="3" step="0.02" value="1.0"><span class="val" id="sigK_v"></span></div>
+  <div class="row"><label>w_k weight</label><input id="wK" type="range" min="0.005" max="0.05" step="0.0005" value="0.022"><span class="val" id="wK_v"></span></div>
+  <div class="row"><label>c_rep</label><input id="cRep" type="range" min="0.2" max="2" step="0.02" value="1.0"><span class="val" id="cRep_v"></span></div>
+  <div class="row"><label>dt</label><input id="dt" type="range" min="0.02" max="0.3" step="0.005" value="0.1"><span class="val" id="dt_v"></span></div>
+  <div class="row"><label>substeps</label><input id="sub" type="range" min="1" max="8" step="1" value="3"><span class="val" id="sub_v"></span></div>
+  <div class="row"><label>particles</label><input id="N" type="range" min="500" max="16000" step="500" value="8000"><span class="val" id="N_v"></span></div>
+  <div class="row"><label>glow</label><input id="psize" type="range" min="0.5" max="4" step="0.05" value="1.8"><span class="val" id="psize_v"></span></div>
+  <div class="row"><label>color</label><input id="cScale" type="range" min="0.4" max="3" step="0.02" value="1.3"><span class="val" id="cScale_v"></span></div>
+  <div class="btns"><button id="pause">⏸ Pause</button><button id="reset">↻ Respawn</button></div>
+  <div id="stat"></div>
+</div>
+<div id="hint">drag: pan · wheel: zoom · sliders update live · Respawn to reseed</div>
+<div id="err"></div>
+
+<script type="module">
+const cv = document.getElementById('cv');
+const errEl = document.getElementById('err');
+function fail(msg){ errEl.style.display='grid'; errEl.textContent = msg;
+  document.getElementById('panel').style.display='none'; }
+
+if (!navigator.gpu) fail('WebGPU が使えません。Chrome / Edge 最新版、または Safari 18+（設定でWebGPU有効化）でお試しください。');
+
+const adapter = navigator.gpu && await navigator.gpu.requestAdapter();
+if (navigator.gpu && !adapter) fail('GPUアダプタを取得できませんでした。');
+
+if (adapter) {
+  const device = await adapter.requestDevice();
+  const ctx = cv.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode:'opaque' });
+
+  // ---------------- shaders ----------------
+  const UNIF = `
+  struct P {
+    muK:f32, sigK:f32, wK:f32, muG:f32,
+    sigG:f32, cRep:f32, dt:f32, n:f32,
+    camX:f32, camY:f32, zoom:f32, aspect:f32,
+    pointSize:f32, cScale:f32, glow:f32, _pad:f32,
+  };`;
+
+  const computeWGSL = UNIF + `
+  @group(0) @binding(0) var<storage, read> posIn: array<vec2f>;
+  @group(0) @binding(1) var<storage, read_write> posOut: array<vec2f>;
+  @group(0) @binding(2) var<uniform> u: P;
+  @group(0) @binding(3) var<storage, read_write> fieldOut: array<f32>;
+
+  @compute @workgroup_size(64)
+  fn main(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    let n = u32(u.n);
+    if (i >= n) { return; }
+    let pi = posIn[i];
+    var U: f32 = 0.0;
+    var gradU = vec2f(0.0);
+    var repF  = vec2f(0.0);
+    let invSk2 = 1.0/(u.sigK*u.sigK);
+    for (var j:u32 = 0u; j < n; j = j + 1u) {
+      let d = pi - posIn[j];
+      let r = max(length(d), 1e-6);
+      let dir = d / r;
+      // Lenia kernel + its radial derivative
+      let t = (r - u.muK)/u.sigK;
+      let K = exp(-t*t);
+      U += K;
+      gradU += (K * (-2.0*(r-u.muK)*invSk2)) * dir;
+      // soft repulsion (= -grad R, pushes outward)
+      let rep = max(1.0 - r, 0.0);
+      repF += (u.cRep * rep) * dir;
+    }
+    U *= u.wK;
+    gradU *= u.wK;
+    let g = (U - u.muG)/u.sigG;
+    let G = exp(-g*g);
+    let dGdU = -2.0*(U - u.muG)/(u.sigG*u.sigG) * G;
+    let vel = dGdU * gradU + repF;   // -gradE = gradG - gradR
+    posOut[i] = pi + u.dt * vel;
+    fieldOut[i] = U;
+  }`;
+
+  const renderWGSL = UNIF + `
+  @group(0) @binding(0) var<storage, read> pos: array<vec2f>;
+  @group(0) @binding(1) var<uniform> u: P;
+  @group(0) @binding(2) var<storage, read> field: array<f32>;
+
+  struct VSOut { @builtin(position) clip:vec4f, @location(0) uv:vec2f, @location(1) col:vec3f };
+
+  fn palette(t:f32) -> vec3f {
+    let a = vec3f(0.22, 0.20, 0.32);
+    let b = vec3f(0.62, 0.55, 0.55);
+    let c = vec3f(1.00, 1.00, 1.00);
+    let d = vec3f(0.00, 0.16, 0.32);
+    return a + b*cos(6.28318*(c*t + d));
+  }
+
+  @vertex
+  fn vs(@builtin(vertex_index) vi:u32, @builtin(instance_index) ii:u32) -> VSOut {
+    var corner = array<vec2f,6>(
+      vec2f(-1.,-1.), vec2f(1.,-1.), vec2f(-1.,1.),
+      vec2f(-1.,1.),  vec2f(1.,-1.), vec2f(1.,1.));
+    let q = corner[vi];
+    let p = pos[ii];
+    let vx = (p.x - u.camX) * u.zoom;
+    let vy = (p.y - u.camY) * u.zoom;
+    let s  = u.pointSize;
+    var o:VSOut;
+    o.clip = vec4f((vx + q.x*s)/u.aspect, vy + q.y*s, 0.0, 1.0);
+    o.uv = q;
+    let t = clamp(field[ii]*u.cScale, 0.0, 1.0);
+    o.col = palette(t) * u.glow;
+    return o;
+  }
+
+  @fragment
+  fn fs(in:VSOut) -> @location(0) vec4f {
+    let r2 = dot(in.uv, in.uv);
+    let a = exp(-r2*3.2);
+    return vec4f(in.col * a, 1.0);   // additive (dst=one)
+  }`;
+
+  // ---------------- pipelines ----------------
+  const computeMod = device.createShaderModule({ code: computeWGSL });
+  const renderMod  = device.createShaderModule({ code: renderWGSL });
+
+  const computePipe = device.createComputePipeline({
+    layout:'auto', compute:{ module:computeMod, entryPoint:'main' } });
+
+  const renderPipe = device.createRenderPipeline({
+    layout:'auto',
+    vertex:{ module:renderMod, entryPoint:'vs' },
+    fragment:{ module:renderMod, entryPoint:'fs', targets:[{
+      format,
+      blend:{ color:{srcFactor:'one',dstFactor:'one',operation:'add'},
+              alpha:{srcFactor:'one',dstFactor:'one',operation:'add'} } }] },
+    primitive:{ topology:'triangle-list' } });
+
+  // ---------------- buffers / state ----------------
+  const uni = new Float32Array(16);
+  const uniBuf = device.createBuffer({ size:64, usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST });
+
+  let pos=[], fieldBuf, computeBG=[], renderBG=[], cur=0, N=0;
+
+  function allocate(n){
+    N = n;
+    pos.forEach(b=>b.destroy && b.destroy());
+    fieldBuf && fieldBuf.destroy();
+    pos = [0,1].map(()=>device.createBuffer({
+      size:n*8, usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST }));
+    fieldBuf = device.createBuffer({ size:n*4, usage:GPUBufferUsage.STORAGE });
+    computeBG = [0,1].map(k=>device.createBindGroup({
+      layout:computePipe.getBindGroupLayout(0),
+      entries:[
+        {binding:0,resource:{buffer:pos[k]}},
+        {binding:1,resource:{buffer:pos[1-k]}},
+        {binding:2,resource:{buffer:uniBuf}},
+        {binding:3,resource:{buffer:fieldBuf}} ] }));
+    renderBG = [0,1].map(k=>device.createBindGroup({
+      layout:renderPipe.getBindGroupLayout(0),
+      entries:[
+        {binding:0,resource:{buffer:pos[k]}},
+        {binding:1,resource:{buffer:uniBuf}},
+        {binding:2,resource:{buffer:fieldBuf}} ] }));
+    cur = 0;
+  }
+
+  function seed(){
+    const side = Math.sqrt(N) * 2.4;          // world span of the spawn square
+    const a = new Float32Array(N*2);
+    for (let i=0;i<N;i++){
+      a[i*2]   = (Math.random()-0.5)*side;
+      a[i*2+1] = (Math.random()-0.5)*side;
+    }
+    device.queue.writeBuffer(pos[0], 0, a);
+    device.queue.writeBuffer(pos[1], 0, a);
+    cur = 0;
+    // frame the spawn area
+    cam.x=0; cam.y=0; cam.zoom = 2/(side*1.05);
+  }
+
+  // ---------------- params from UI ----------------
+  const P = {};
+  const ids = ['muG','sigG','muK','sigK','wK','cRep','dt','sub','N','psize','cScale'];
+  function readUI(){
+    ids.forEach(id=>{
+      const el=document.getElementById(id);
+      P[id]=parseFloat(el.value);
+      const v=document.getElementById(id+'_v');
+      if(v) v.textContent = (id==='N'||id==='sub')? el.value :
+        (id==='wK'? P[id].toFixed(3): P[id].toFixed(2));
+    });
+  }
+  ids.forEach(id=>document.getElementById(id).addEventListener('input', ()=>{
+    readUI();
+    if(id==='N' && P.N!==N){ allocate(P.N); seed(); }
+  }));
+  readUI();
+
+  // ---------------- camera / interaction ----------------
+  const cam = { x:0, y:0, zoom:0.01 };
+  let dragging=false, lx=0, ly=0;
+  cv.addEventListener('pointerdown', e=>{ dragging=true; lx=e.clientX; ly=e.clientY; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener('pointerup',   ()=>dragging=false);
+  cv.addEventListener('pointermove', e=>{
+    if(!dragging) return;
+    const dx=e.clientX-lx, dy=e.clientY-ly; lx=e.clientX; ly=e.clientY;
+    const asp = cv.width/cv.height;
+    cam.x -= (2*dx/cv.width)*asp/cam.zoom;
+    cam.y -= (-2*dy/cv.height)/cam.zoom;
+  });
+  cv.addEventListener('wheel', e=>{
+    e.preventDefault();
+    const asp = cv.width/cv.height;
+    const rect=cv.getBoundingClientRect();
+    const ndcx=(2*(e.clientX-rect.left)/rect.width-1);
+    const ndcy=(1-2*(e.clientY-rect.top)/rect.height);
+    const wx=cam.x+ndcx*asp/cam.zoom, wy=cam.y+ndcy/cam.zoom;
+    cam.zoom *= Math.exp(-e.deltaY*0.0015);
+    cam.zoom = Math.min(Math.max(cam.zoom, 1e-4), 5);
+    cam.x = wx - ndcx*asp/cam.zoom;
+    cam.y = wy - ndcy/cam.zoom;
+  }, {passive:false});
+
+  let paused=false;
+  document.getElementById('pause').onclick = e=>{ paused=!paused; e.target.textContent = paused?'▶ Play':'⏸ Pause'; };
+  document.getElementById('reset').onclick = ()=>seed();
+
+  // ---------------- resize ----------------
+  function resize(){
+    const dpr=Math.min(devicePixelRatio||1, 2);
+    cv.width = Math.floor(innerWidth*dpr);
+    cv.height= Math.floor(innerHeight*dpr);
+  }
+  addEventListener('resize', resize); resize();
+
+  // ---------------- init ----------------
+  allocate(P.N); seed();
+
+  // ---------------- loop ----------------
+  const stat=document.getElementById('stat');
+  let t0=performance.now(), frames=0, fps=0;
+  function writeUni(){
+    uni.set([P.muK,P.sigK,P.wK,P.muG, P.sigG,P.cRep,P.dt,N,
+             cam.x,cam.y,cam.zoom,cv.width/cv.height,
+             P.psize*cam.zoom, P.cScale, P.psize>0? (1.0):1.0, 0]);
+    device.queue.writeBuffer(uniBuf, 0, uni);
+  }
+
+  function frame(){
+    writeUni();
+    const enc = device.createCommandEncoder();
+    if(!paused){
+      const steps=P.sub|0;
+      const cp = enc.beginComputePass();
+      cp.setPipeline(computePipe);
+      for(let s=0;s<steps;s++){
+        cp.setBindGroup(0, computeBG[cur]);
+        cp.dispatchWorkgroups(Math.ceil(N/64));
+        cur = 1-cur;
+      }
+      cp.end();
+    }
+    const rp = enc.beginRenderPass({ colorAttachments:[{
+      view: ctx.getCurrentTexture().createView(),
+      clearValue:{r:0.02,g:0.024,b:0.04,a:1}, loadOp:'clear', storeOp:'store' }] });
+    rp.setPipeline(renderPipe);
+    rp.setBindGroup(0, renderBG[cur]);
+    rp.draw(6, N);
+    rp.end();
+    device.queue.submit([enc.finish()]);
+
+    frames++;
+    const now=performance.now();
+    if(now-t0>500){ fps=Math.round(frames*1000/(now-t0)); frames=0; t0=now;
+      stat.textContent = `${N.toLocaleString()} particles · ${fps} fps · O(N²)=${(N*N/1e6).toFixed(1)}M/step`; }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+</script>
